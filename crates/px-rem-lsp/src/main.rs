@@ -12,23 +12,28 @@
 
 mod text;
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::error::Error;
 use std::path::PathBuf;
 
-/// Append a diagnostic line to `$PX_REM_LSP_LOG` (or `~/px-rem-lsp.log`), if
-/// writable. No-op when neither path resolves. Used to debug what Zed sends.
+/// True when `$PX_REM_LSP_LOG` is set — i.e. diagnostic logging is requested.
+/// Checked before building any log message so the default (unset) path does no
+/// work per request.
+fn diag_enabled() -> bool {
+    std::env::var_os("PX_REM_LSP_LOG").is_some()
+}
+
+/// Append a diagnostic line to `$PX_REM_LSP_LOG`, if set and writable. A no-op
+/// when the variable is unset, so the hot path pays nothing by default. Callers
+/// that build an expensive message should guard it with [`diag_enabled`] first.
 fn diag(msg: &str) {
     use std::io::Write;
-    let path = std::env::var("PX_REM_LSP_LOG").ok().or_else(|| {
-        std::env::var("HOME")
-            .ok()
-            .map(|home| format!("{home}/px-rem-lsp.log"))
-    });
-    if let Some(path) = path {
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(f, "{msg}");
-        }
+    let Some(path) = std::env::var_os("PX_REM_LSP_LOG") else {
+        return;
+    };
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{msg}");
     }
 }
 
@@ -43,9 +48,7 @@ use lsp_types::{
     TextEdit, Url, WorkDoneProgressOptions, WorkspaceEdit,
 };
 
-use px_rem_core::{
-    conversions, find_tokens, parse_base_px, Config, Unit, CONFIG_FILE, DEFAULT_BASE_PX,
-};
+use px_rem_core::{find_tokens, parse_base_px, Config, Unit, CONFIG_FILE, DEFAULT_BASE_PX};
 
 use crate::text::{offset_to_position, position_to_offset};
 
@@ -62,14 +65,37 @@ struct Server {
     documents: HashMap<Url, Document>,
     roots: Vec<PathBuf>,
     config: Config,
+    /// Memoised result of [`Server::resolve_base_px`]. Resolving may touch the
+    /// filesystem, so we cache it and only recompute after
+    /// [`Server::invalidate_base_px`] clears it (on a config or config-file
+    /// change) rather than on every code-action request.
+    base_px_cache: Cell<Option<f64>>,
 }
 
 impl Server {
-    /// Resolve `base_px`, highest priority first:
-    /// 1. `lsp.px-rem-lsp.settings.base_px` from `settings.json`;
-    /// 2. `base_px` in the project `.px-rem-converter.json` (re-read live);
-    /// 3. the built-in default.
+    /// Resolve `base_px`, memoising the result so repeated code-action requests
+    /// don't re-run [`Server::resolve_base_px`] (which may read from disk).
     fn base_px(&self) -> f64 {
+        if let Some(cached) = self.base_px_cache.get() {
+            return cached;
+        }
+        let resolved = self.resolve_base_px();
+        self.base_px_cache.set(Some(resolved));
+        resolved
+    }
+
+    /// Drop the cached `base_px` so the next [`Server::base_px`] recomputes it.
+    /// Called when the forwarded config changes, or when the project config
+    /// file is edited in the editor.
+    fn invalidate_base_px(&self) {
+        self.base_px_cache.set(None);
+    }
+
+    /// Compute `base_px` from its sources, highest priority first:
+    /// 1. `lsp.px-rem-lsp.settings.base_px` from `settings.json`;
+    /// 2. `base_px` in the project `.px-rem-converter.json`;
+    /// 3. the built-in default.
+    fn resolve_base_px(&self) -> f64 {
         if let Some(base) = self.config.base_px {
             return base;
         }
@@ -99,12 +125,19 @@ impl Server {
             diag(&format!("codeAction: filtered out by config; tags={tags:?}"));
             return Vec::new();
         }
-        diag(&format!(
-            "codeAction: uri={uri} lang={} range={:?} tokens={}",
-            document.language_id,
-            params.range,
-            find_tokens(text).len()
-        ));
+
+        // Tokenise the document once and reuse the result for every action
+        // below (per-token and file-wide) instead of re-scanning per use.
+        let tokens = find_tokens(text);
+
+        if diag_enabled() {
+            diag(&format!(
+                "codeAction: uri={uri} lang={} range={:?} tokens={}",
+                document.language_id,
+                params.range,
+                tokens.len()
+            ));
+        }
 
         // Normalise the request range to a byte span.
         let a = position_to_offset(text, params.range.start);
@@ -115,7 +148,7 @@ impl Server {
         let mut actions = Vec::new();
 
         // Per-token actions for the value(s) under the cursor / selection.
-        for token in find_tokens(text) {
+        for token in &tokens {
             let touched = if lo == hi {
                 // Empty selection (a cursor): inside or immediately adjacent.
                 lo >= token.start && lo <= token.end
@@ -135,17 +168,20 @@ impl Server {
 
         // File-wide actions: "Convert all px → rem in file" and the reverse.
         // Offered whenever the file contains at least one token of that unit,
-        // regardless of cursor position.
+        // regardless of cursor position. Reuses the single `tokens` scan above.
         for (from, to) in [(Unit::Px, "rem"), (Unit::Rem, "px")] {
-            let convs = conversions(text, base_px, Some(from));
-            if convs.is_empty() {
+            let edits: Vec<TextEdit> = tokens
+                .iter()
+                .filter(|token| token.value.unit == from)
+                .map(|token| {
+                    let new_text = token.value.convert(base_px).to_css();
+                    text_edit(text, token.start, token.end, new_text)
+                })
+                .collect();
+            if edits.is_empty() {
                 continue;
             }
-            let edits = convs
-                .iter()
-                .map(|(token, new_text)| text_edit(text, token.start, token.end, new_text.clone()))
-                .collect();
-            let title = format!("Convert all {} → {to} in file ({})", from.suffix(), convs.len());
+            let title = format!("Convert all {} → {to} in file ({})", from.suffix(), edits.len());
             actions.push(action(uri, title, edits));
         }
 
@@ -196,6 +232,15 @@ fn doc_tags(uri: &Url, language_id: &str) -> Vec<String> {
         }
     }
     tags
+}
+
+/// True when `uri` points at the project config file ([`CONFIG_FILE`]), by
+/// basename. Used to invalidate the cached `base_px` when that file is edited
+/// in the editor.
+fn is_config_uri(uri: &Url) -> bool {
+    let path = uri.path();
+    let file = path.rsplit('/').next().unwrap_or(path);
+    file == CONFIG_FILE
 }
 
 /// Collect file-system workspace roots from the initialize params, preferring
@@ -250,6 +295,7 @@ fn main() -> Result<(), Box<dyn Error + Sync + Send>> {
         documents: HashMap::new(),
         roots: server_roots,
         config,
+        base_px_cache: Cell::new(None),
     };
 
     for message in &connection.receiver {
@@ -284,6 +330,11 @@ fn main() -> Result<(), Box<dyn Error + Sync + Send>> {
                         "didOpen: uri={} lang={}",
                         p.text_document.uri, p.text_document.language_id
                     ));
+                    // Editing the project config file in the editor should take
+                    // effect without a restart, so drop the cached base_px.
+                    if is_config_uri(&p.text_document.uri) {
+                        server.invalidate_base_px();
+                    }
                     server.documents.insert(
                         p.text_document.uri,
                         Document {
@@ -294,6 +345,9 @@ fn main() -> Result<(), Box<dyn Error + Sync + Send>> {
                 }
                 m if m == lsp_types::notification::DidChangeTextDocument::METHOD => {
                     let p: DidChangeTextDocumentParams = serde_json::from_value(note.params)?;
+                    if is_config_uri(&p.text_document.uri) {
+                        server.invalidate_base_px();
+                    }
                     // FULL sync: the last change event carries the whole document.
                     // Preserve the language id captured at didOpen.
                     if let Some(change) = p.content_changes.into_iter().last() {
@@ -304,6 +358,9 @@ fn main() -> Result<(), Box<dyn Error + Sync + Send>> {
                 }
                 m if m == lsp_types::notification::DidCloseTextDocument::METHOD => {
                     let p: DidCloseTextDocumentParams = serde_json::from_value(note.params)?;
+                    if is_config_uri(&p.text_document.uri) {
+                        server.invalidate_base_px();
+                    }
                     server.documents.remove(&p.text_document.uri);
                 }
                 m if m == lsp_types::notification::DidChangeConfiguration::METHOD => {
@@ -311,6 +368,7 @@ fn main() -> Result<(), Box<dyn Error + Sync + Send>> {
                     // settings.json edits apply without restarting the server.
                     let p: DidChangeConfigurationParams = serde_json::from_value(note.params)?;
                     server.config = Config::from_json_value(&p.settings);
+                    server.invalidate_base_px();
                 }
                 _ => {}
             },
