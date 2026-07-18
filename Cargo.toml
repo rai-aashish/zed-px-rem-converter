@@ -1,0 +1,26 @@
+# Extension crate: the thin Zed-integration layer.
+#
+# Compiled to a WebAssembly component (`crate-type = ["cdylib"]`) that Zed loads
+# at runtime. All editor-agnostic logic lives in the `px-rem-core` workspace
+# member so it can be unit-tested on the host without the wasm-only
+# `zed_extension_api` dependency.
+[package]
+name = "px-rem-converter"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+zed_extension_api = "0.7.0"
+px-rem-core = { path = "crates/px-rem-core" }
+
+# Root package doubles as the workspace root. `px-rem-core` is a separate member
+# so `cargo test -p px-rem-core` builds only the pure logic (no wasm target
+# needed). Zed builds this root crate to wasm when installing the extension.
+[workspace]
+members = ["crates/px-rem-core", "crates/px-rem-lsp"]

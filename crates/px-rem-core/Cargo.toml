@@ -1,0 +1,15 @@
+# Editor-agnostic conversion core.
+#
+# Deliberately free of any `zed_extension_api` dependency so it compiles and
+# tests on the host: `cargo test -p px-rem-core`. Both `regex` and `serde_json`
+# also compile cleanly to `wasm32` for the extension build.
+[package]
+name = "px-rem-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+regex = "1"
+serde_json = "1"

@@ -1,0 +1,76 @@
+# Zed extension manifest.
+#
+# `schema_version = 1` is the current manifest schema for Rust extensions
+# (zed_extension_api 0.7.0). Conversion is provided entirely through in-editor
+# code actions, served by the `px-rem-lsp` language server registered below.
+id = "px-rem-converter"
+name = "PX ↔ REM Converter"
+version = "0.1.0"
+schema_version = 1
+authors = ["Aashish Rai <2aashishrai@gmail.com>"]
+description = "Convert CSS values between px and rem, bidirectionally, with a configurable base."
+repository = "https://github.com/rai-aashish/zed-px-rem-converter"
+
+# Language server that provides in-editor "Convert px ↔ rem" code actions.
+# Zed launches the `px-rem-lsp` binary (see `language_server_command` in
+# src/lib.rs) and applies the edits it returns.
+#
+# There is no "all files" wildcard in Zed, so we enumerate the languages where
+# px/rem realistically appear — stylesheets, markup, JS/TS (inline styles,
+# Tailwind arbitrary values like `p-[16px]`), templating, and "Plain Text" to
+# cover files Zed doesn't otherwise recognize (and comments/strings within
+# them). The server is language-agnostic, so add any language name here and
+# reload to extend coverage. Unlisted or uninstalled languages are simply
+# ignored — they never cause a load error.
+[language_servers.px-rem-lsp]
+name = "PX ↔ REM Converter"
+languages = [
+    # Stylesheets
+    "CSS",
+    "SCSS",
+    "Sass",
+    "Less",
+    # Markup & templating
+    "HTML",
+    "ERB",
+    "PHP",
+    "Vue",
+    "Svelte",
+    "Astro",
+    "Handlebars",
+    "Twig",
+    "Liquid",
+    "Blade",
+    "Pug",
+    # JS / TS
+    "JavaScript",
+    "JSX",
+    "TypeScript",
+    "TSX",
+    # Config & data
+    "JSON",
+    "JSONC",
+    "JSON5",
+    "YAML",
+    "TOML",
+    # Docs
+    "Markdown",
+    "MDX",
+    # Broad general-purpose languages (px/rem in strings/comments)
+    "Python",
+    "Ruby",
+    "Go",
+    "Rust",
+    "Java",
+    "Kotlin",
+    "Swift",
+    "Dart",
+    "C",
+    "C++",
+    "C#",
+    "Lua",
+    "Elixir",
+    "HEEX",
+    # Catches files Zed doesn't otherwise recognize (and their comments)
+    "Plain Text",
+]
